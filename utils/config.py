@@ -5,8 +5,11 @@
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Literal
+
+ANYROUTER_CHECK_IN_PATH = '/api/user/checkin'
+LEGACY_CHECK_IN_PATH = '/api/user/sign_in'
 
 
 @dataclass
@@ -16,7 +19,7 @@ class ProviderConfig:
 	name: str
 	domain: str
 	login_path: str = '/login'
-	sign_in_path: str | None = '/api/user/sign_in'
+	sign_in_path: str | None = LEGACY_CHECK_IN_PATH
 	user_info_path: str = '/api/user/self'
 	api_user_key: str = 'new-api-user'
 	bypass_method: Literal['waf_cookies'] | None = None
@@ -54,7 +57,7 @@ class ProviderConfig:
 			name=name,
 			domain=data['domain'],
 			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
-			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
+			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else LEGACY_CHECK_IN_PATH),
 			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
 			api_user_key=data.get('api_user_key', defaults.api_user_key if defaults else 'new-api-user'),
 			bypass_method=data.get('bypass_method', defaults.bypass_method if defaults else None),
@@ -86,7 +89,7 @@ class AppConfig:
 				name='anyrouter',
 				domain='https://anyrouter.top',
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				sign_in_path=ANYROUTER_CHECK_IN_PATH,
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
@@ -155,6 +158,7 @@ class AccountConfig:
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	access_token: str | None = field(default=None, repr=False)
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -169,6 +173,7 @@ class AccountConfig:
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			access_token=data.get('access_token'),
 		)
 
 	def has_login_credentials(self) -> bool:
@@ -205,19 +210,28 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if 'api_user' not in account_dict:
-				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
+			access_token = account_dict.get('access_token')
+			if 'access_token' in account_dict:
+				if (
+					not isinstance(access_token, str)
+					or not access_token.isascii()
+					or not access_token.isprintable()
+					or ' ' in access_token
+				):
 					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
+						f'ERROR: Account {i + 1} access_token must be a raw token without whitespace or Bearer prefix'
 					)
 					return None
 
-			has_cookies = 'cookies' in account_dict and account_dict['cookies']
+			has_cookies = account_dict.get('cookies')
 			has_login = account_dict.get('email') and account_dict.get('password')
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			if not access_token and not has_cookies and not has_login:
+				print(f'ERROR: Account {i + 1} must have access_token, cookies, or email+password')
+				return None
+
+			if not access_token and not has_login and not account_dict.get('api_user'):
+				print(f'ERROR: Account {i + 1} missing required field (api_user) for session cookies')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

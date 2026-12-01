@@ -33,7 +33,14 @@ from utils.browser import (
 	verify_browser_login,
 	wait_for_waf_ready,
 )
-from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.config import (
+	ANYROUTER_CHECK_IN_PATH,
+	LEGACY_CHECK_IN_PATH,
+	AccountConfig,
+	AppConfig,
+	ProviderConfig,
+	load_accounts_config,
+)
 from utils.debug import debug_print, is_debug_enabled
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
@@ -251,7 +258,23 @@ def get_user_info(client, headers, user_info_url: str):
 					'used_quota': used_quota,
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
 				}
-		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
+		error = f'Failed to get user info: HTTP {response.status_code}'
+		if response.status_code == 401:
+			try:
+				payload = response.json()
+			except ValueError:
+				payload = None
+			code = payload.get('code') if isinstance(payload, dict) else None
+			if code in (
+				'AUTH_UNAUTHORIZED',
+				'AUTH_TOKEN_EXPIRED',
+				'AUTH_SESSION_REVOKED',
+				'AUTH_USER_DISABLED',
+				'ACCESS_TOKEN_EXPIRED',
+				'ACCESS_TOKEN_LEGACY_RETIRED',
+			):
+				error += f' ({code})'
+		return {'success': False, 'error': error, 'status_code': response.status_code}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
@@ -272,47 +295,102 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 			print(f'[FAILED] {account_name}: Unable to get WAF cookies')
 			return None
 	else:
-		print(f'[INFO] {account_name}: Bypass WAF not required, using user cookies directly')
+		print(f'[INFO] {account_name}: No WAF cookies required')
 
 	return {**waf_cookies, **user_cookies}
 
 
-def execute_check_in(client, account_name: str, provider_config, headers: dict):
-	"""执行签到请求"""
-	print(f'[NETWORK] {account_name}: Executing check-in')
-
-	checkin_headers = headers.copy()
-	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
-
-	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
-	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
-
+def _post_check_in(client: httpx.Client, account_name: str, sign_in_url: str, headers: dict, *, new_api: bool) -> bool:
+	response = client.post(sign_in_url, headers=headers, timeout=30)
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
 
-	if response.status_code == 200:
-		try:
-			result = response.json()
-			if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				error_msg = result.get('msg', result.get('message', 'Unknown error'))
-				already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
-				if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
-					print(f'[SUCCESS] {account_name}: Already checked in today')
-					return True
-				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
-				return False
-		except json.JSONDecodeError:
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
-	else:
+	if response.status_code != 200:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
 		return False
+
+	try:
+		result = response.json()
+	except ValueError:
+		if not new_api and 'success' in response.text.lower():
+			print(f'[SUCCESS] {account_name}: Check-in successful!')
+			return True
+		result = None
+
+	if not isinstance(result, dict):
+		print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
+		return False
+
+	if new_api:
+		success = result.get('success') is True
+	else:
+		success = result.get('ret') == 1 or result.get('code') == 0 or bool(result.get('success'))
+	if success:
+		data = result.get('data')
+		quota_awarded = data.get('quota_awarded') if new_api and isinstance(data, dict) else None
+		reward = f' (quota awarded: {quota_awarded})' if type(quota_awarded) is int else ''
+		print(f'[SUCCESS] {account_name}: Check-in successful!{reward}')
+		return True
+
+	error_msg = str(result.get('msg') or result.get('message') or 'Unknown error')
+	already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
+	if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
+		print(f'[SUCCESS] {account_name}: Already checked in today')
+		return True
+	print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
+	return False
+
+
+def _read_check_in_status(response: httpx.Response, account_name: str) -> bool | None:
+	if response.status_code != 200:
+		print(f'[FAILED] {account_name}: Could not query check-in status - HTTP {response.status_code}')
+		return None
+
+	try:
+		result = response.json()
+	except ValueError:
+		result = None
+
+	if isinstance(result, dict):
+		if result.get('success') is False:
+			print(
+				f'[FAILED] {account_name}: Could not query check-in status - {result.get("message") or "Unknown error"}'
+			)
+			return None
+		data = result.get('data')
+		if result.get('success') is True and isinstance(data, dict):
+			if data.get('enabled') is False:
+				print(f'[FAILED] {account_name}: Check-in feature is not enabled')
+				return None
+			stats = data.get('stats')
+			if isinstance(stats, dict) and isinstance(checked_in := stats.get('checked_in_today'), bool):
+				return checked_in
+
+	print(f'[FAILED] {account_name}: Could not query check-in status - Invalid response format')
+	return None
+
+
+def execute_check_in(client: httpx.Client, account_name: str, provider_config: ProviderConfig, headers: dict) -> bool:
+	"""执行签到请求；AnyRouter 优先使用 New API 的状态和签到接口。"""
+	print(f'[NETWORK] {account_name}: Executing check-in')
+	path = provider_config.sign_in_path
+	new_api = provider_config.name == 'anyrouter' and path == ANYROUTER_CHECK_IN_PATH
+	checkin_headers = {**headers, 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
+
+	if new_api:
+		status = client.get(f'{provider_config.domain}{path}', headers=headers, timeout=30)
+		if status.status_code in (404, 405) and 'Authorization' not in headers:
+			print(f'[INFO] {account_name}: Check-in status endpoint unavailable, using legacy check-in')
+			path = LEGACY_CHECK_IN_PATH
+			new_api = False
+		else:
+			checked_in = _read_check_in_status(status, account_name)
+			if checked_in is None:
+				return False
+			if checked_in:
+				print(f'[SUCCESS] {account_name}: Already checked in today')
+				return True
+
+	return _post_check_in(client, account_name, f'{provider_config.domain}{path}', checkin_headers, new_api=new_api)
 
 
 def format_check_in_notification(detail: dict) -> str:
@@ -362,11 +440,13 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
 	all_cookies = None
 	resolved_api_user: str | None = None
 	auth_method = None
-	if account.has_login_credentials():
+	if account.access_token:
+		all_cookies = await prepare_cookies(account_name, provider_config, {})
+		auth_method = 'dashboard access token'
+	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
 		login_result = await login_with_credentials(
@@ -391,7 +471,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if all_cookies is None or (not all_cookies and not account.access_token):
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
@@ -444,15 +524,27 @@ def run_check_in_requests(
 				'Sec-Fetch-Site': 'same-origin',
 			}
 
-			api_user = api_user_override or account.api_user
-			if api_user:
-				headers[provider_config.api_user_key] = api_user
+			if account.access_token:
+				headers['Authorization'] = f'Bearer {account.access_token}'
+			else:
+				api_user = api_user_override or account.api_user
+				if api_user:
+					headers[provider_config.api_user_key] = api_user
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)
-			if user_info_before and user_info_before.get('success'):
+			if user_info_before.get('status_code') == 401:
+				hint = (
+					'Check that the dashboard access token is valid for this site'
+					if account.access_token
+					else 'Sign in again and verify the session and user ID, or use a dashboard access token if supported'
+				)
+				user_info_before['error'] += f'. {hint}'
+				print(f'[FAILED] {account_name}: {user_info_before["error"]}')
+				return False, user_info_before, None
+			if user_info_before.get('success'):
 				print(user_info_before['display'])
-			elif user_info_before:
+			else:
 				print(user_info_before.get('error', 'Unknown error'))
 
 			if provider_config.needs_manual_check_in():
@@ -566,6 +658,8 @@ async def main():
 					account_result += f'\n{user_info_after["display"]}'
 				elif user_info_after:
 					account_result += f'\n{user_info_after.get("error", "Unknown error")}'
+				elif user_info_before and user_info_before.get('error'):
+					account_result += f'\n{user_info_before["error"]}'
 				notification_content.append(account_result)
 
 		except Exception as e:

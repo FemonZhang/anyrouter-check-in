@@ -83,6 +83,7 @@
 - `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
 - `cookies`：兼容旧版的 session cookies 登录方式
 - `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `access_token`：若站点支持 New API 面板个人访问令牌，可填写面板签发的令牌原值（以 `nap_` 开头，不加 `Bearer `）。此方式优先于邮箱密码和账号 Session，不需要 `api_user`；站点需要 WAF Cookies 时仍按 Provider 配置获取。不要填写模型调用用的 `sk-` 密钥或短期浏览器令牌。参照 New API `v1.0.0-rc.52`，选择 `profile:read`、`wallet:read` 和 `wallet:write` 权限。
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -121,7 +122,7 @@
 
 ## 执行时间
 
-- 脚本每 6 小时执行一次（1. action 无法准确触发，基本延时 1~1.5h；2. 目前观测到 anyrouter 的签到是每 24h 而不是零点就可签到）
+- 脚本每 6 小时执行一次，实际触发时间可能延迟。AnyRouter 新接口以服务端返回的今日签到状态为准。
 - 你也可以随时手动触发签到
 
 ## 注意事项
@@ -129,7 +130,7 @@
 - 请确保每个账号的 cookies 和 API User 都是正确的
 - 可以在 Actions 页面查看详细的运行日志
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
-- 报 401 错误，请重新获取 cookies，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- 报 `401` 时，先确认浏览器能正常登录。如果站点仍使用 `session`，从同一账号的一次成功的 `/api/user/self` 请求重新核对 `session` 和 `new-api-user`。如果站点已改用 New API 面板令牌，使用上面的 `access_token` 配置。脚本在首次用户信息请求返回 `401` 时不会继续提交签到。
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
@@ -232,7 +233,7 @@
 
 - `domain` (必需)：服务商的域名
 - `login_path` (可选)：登录页面路径，默认为 `/login`（仅在 `bypass_method` 为 `"waf_cookies"` 时使用）
-- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/sign_in`
+- `sign_in_path` (可选)：签到 API 路径。新添加的服务商默认使用 `/api/user/sign_in`；覆盖内置服务商时，不填写则沿用其默认值。
 - `user_info_path` (可选)：用户信息 API 路径，默认为 `/api/user/self`
 - `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`
 - `bypass_method` (可选)：WAF 绕过方法
@@ -259,7 +260,8 @@
 
 - `anyrouter`：
   - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `sign_in_path: "/api/user/checkin"`（先用 `GET` 查询今日状态，仅未签到时用 `POST` 提交）
+  - 使用旧 Session 或邮箱密码登录时，状态接口返回 HTTP `404` 或 `405` 才回退到 `/api/user/sign_in`；令牌模式不回退。如果站点要求 Turnstile 验证，请在网页端完成签到。
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）
